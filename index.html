@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6502 組譯器與模擬 6502 Assembler</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#e6edf3;--mut:#9da7b3;--acc:#f0883e;--acc2:#3fb950;--bad:#f85149;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;line-height:1.55}
+header{padding:20px 16px 6px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(22px,5vw,34px)}h1 .en{color:var(--acc)}
+.sub{color:var(--mut);max-width:760px}main{max-width:1100px;margin:auto;padding:12px 16px 30px;display:grid;gap:14px}
+@media(min-width:860px){main{grid-template-columns:1.15fr .85fr}.wide{grid-column:1/-1}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}h2{margin:0 0 8px;font-size:17px}
+textarea{width:100%;min-height:340px;background:#0a0e13;color:#c9f7c9;border:1px solid var(--line);border-radius:10px;padding:10px;font-family:var(--mono);font-size:13.5px;tab-size:8}
+pre{background:#0a0e13;border:1px solid var(--line);border-radius:10px;padding:10px;overflow:auto;font-family:var(--mono);font-size:12.5px;white-space:pre-wrap;word-break:break-all;max-height:300px}
+button,select,input{background:#21262d;color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 13px;font-size:14px;cursor:pointer}
+button:hover{border-color:var(--acc)}button.primary{background:var(--acc);color:#161006;border-color:var(--acc);font-weight:700}
+button.go{background:var(--acc2);color:#04150a;border-color:var(--acc2);font-weight:700}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.mut{color:var(--mut);font-size:13px}
+.regs{display:grid;grid-template-columns:repeat(auto-fit,minmax(74px,1fr));gap:8px}.reg{background:#0a0e13;border:1px solid var(--line);border-radius:10px;padding:8px;text-align:center}
+.reg b{display:block;font-family:var(--mono);font-size:18px;color:var(--acc)}.reg span{font-size:11px;color:var(--mut);letter-spacing:.08em}
+.flags{display:flex;gap:6px;flex-wrap:wrap}.flag{font-family:var(--mono);border:1px solid var(--line);border-radius:8px;padding:4px 9px;color:var(--mut)}
+.flag.on{background:var(--acc);color:#161006;font-weight:700;border-color:var(--acc)}
+.err{color:var(--bad)}.ok{color:var(--acc2)}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:5px 6px;text-align:left}td{font-family:var(--mono)}
+footer{max-width:1100px;margin:auto;padding:0 16px 28px;color:var(--mut);font-size:12.5px}
+label{font-size:13px;color:var(--mut)}input[type=range]{accent-color:var(--acc)}
+</style>
+</head>
+<body>
+<header>
+<h1>6502 組譯器與模擬 <span class="en">6502 Assembler</span></h1>
+<p class="sub">兩階段（two-pass）組譯器 + 週期精確的 MOS 6502 CPU 核心：151 個官方 opcode、13 種定址模式、頁跨越（page-cross）與分支週期懲罰、NMOS BCD 十進位模式、JMP 間接定址頁邊界 bug、IRQ／NMI／BRK 中斷行為。改程式、組譯、單步執行，看暫存器與旗標怎麼變。</p>
+</header>
+<main>
+<section class="card">
+<h2>組合語言 Assembly</h2>
+<div class="row">
+<label for="example">範例</label>
+<select id="example">
+<option value="fib">費氏數列 Fibonacci</option>
+<option value="mul">8×8 乘法 Multiply</option>
+<option value="bcd">BCD 十進位加法</option>
+<option value="string">字串複製（間接索引）</option>
+<option value="irq">中斷處理 IRQ handler</option>
+</select>
+<button id="assemble" class="primary">組譯 Assemble</button>
+</div>
+<textarea id="src" spellcheck="false" aria-label="組合語言原始碼"></textarea>
+<p class="mut">語法：標籤 <code>loop:</code>、常數 <code>PTR = $10</code>、<code>.org $8000</code>、<code>.byte</code>／<code>.word</code>／<code>.text "HI"</code>；數字支援 <code>$FF</code>、<code>%1010</code>、十進位、<code>'A'</code>；運算式支援 <code>label+1</code>、<code>&lt;label</code>（低位元組）、<code>&gt;label</code>（高位元組）。註解以 <code>;</code> 開頭。</p>
+<div id="asmStatus" class="mut" role="status"></div>
+</section>
+
+<section class="card">
+<h2>CPU 狀態</h2>
+<div class="regs" id="regs"></div>
+<div class="row"><span class="mut">旗標 P：</span><div class="flags" id="flags"></div></div>
+<div class="row">
+<button id="step" class="go">單步 Step</button>
+<button id="run">執行 Run</button>
+<button id="reset">重置 Reset</button>
+<button id="irqBtn">觸發 IRQ</button>
+<button id="nmiBtn">觸發 NMI</button>
+</div>
+<div class="row">
+<label for="speed">速度 <span id="speedVal">10</span> 步/幀</label>
+<input type="range" id="speed" min="1" max="500" value="10">
+</div>
+<p class="mut" id="nextIns">下一道指令：—</p>
+<h2>記憶體 Memory（PC 附近）</h2>
+<pre id="memView">—</pre>
+<h2>零頁 Zero page $0000–$003F</h2>
+<pre id="zpView">—</pre>
+</section>
+
+<section class="card wide">
+<h2>組譯清單 Listing</h2>
+<pre id="listing">按「組譯」產生機器碼清單。</pre>
+</section>
+
+<section class="card wide">
+<h2>定址模式 Addressing modes</h2>
+<table>
+<tr><th>模式</th><th>寫法</th><th>位元組</th><th>說明</th></tr>
+<tr><td>Immediate</td><td>LDA #$42</td><td>2</td><td>運算元本身就是常數</td></tr>
+<tr><td>Zero page</td><td>LDA $10</td><td>2</td><td>零頁位址，快 1 週期</td></tr>
+<tr><td>Zero page,X/Y</td><td>LDA $10,X</td><td>2</td><td>索引後在零頁內回繞（wrap）</td></tr>
+<tr><td>Absolute</td><td>LDA $1234</td><td>3</td><td>完整 16 位元位址</td></tr>
+<tr><td>Absolute,X/Y</td><td>LDA $1234,X</td><td>3</td><td>跨頁時多 1 週期（讀取類）</td></tr>
+<tr><td>(Indirect,X)</td><td>LDA ($10,X)</td><td>2</td><td>先加 X 再取零頁指標</td></tr>
+<tr><td>(Indirect),Y</td><td>LDA ($10),Y</td><td>2</td><td>先取零頁指標再加 Y，跨頁 +1 週期</td></tr>
+<tr><td>Indirect (JMP)</td><td>JMP ($1234)</td><td>3</td><td>NMOS 有頁邊界 bug：$10FF 的高位元組取自 $1000</td></tr>
+<tr><td>Relative</td><td>BNE loop</td><td>2</td><td>有號 8 位元偏移 −128..+127</td></tr>
+<tr><td>Accumulator</td><td>ASL A</td><td>1</td><td>直接對 A 移位</td></tr>
+<tr><td>Implied</td><td>INX / RTS</td><td>1</td><td>無運算元</td></tr>
+</table>
+<p class="mut">中斷：IRQ 在 I 旗標為 1 時被遮罩；NMI 不受遮罩（邊緣觸發）；BRK 會 push PC+2 與 B=1 的 P。RTI 還原 P 與 PC，RTS 還原 PC 再 +1。堆疊位於 $0100–$01FF，SP 向下生長。</p>
+</section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途之模擬教學工具，與 MOS Technology／Western Design Center 無關；6502 為其各自權利人之商標。週期數依官方資料表，NMOS 未公開 opcode 未實作（執行到會停機並提示）。</footer>
+
+<script>
+'use strict';
+/* ============ Opcode table (151 official opcodes) ============ */
+// mnemonic: mode=opcodeHex,...  modes: imp acc imm zp zpx zpy abs absx absy ind izx izy rel
+var TABLE_SRC = {
+ADC:'imm69 zp65 zpx75 abs6D absx7D absy79 izx61 izy71',
+AND:'imm29 zp25 zpx35 abs2D absx3D absy39 izx21 izy31',
+ASL:'acc0A zp06 zpx16 abs0E absx1E',
+BCC:'rel90',BCS:'relB0',BEQ:'relF0',BMI:'rel30',BNE:'relD0',BPL:'rel10',BVC:'rel50',BVS:'rel70',
+BIT:'zp24 abs2C',BRK:'imp00',
+CLC:'imp18',CLD:'impD8',CLI:'imp58',CLV:'impB8',SEC:'imp38',SED:'impF8',SEI:'imp78',
+CMP:'immC9 zpC5 zpxD5 absCD absxDD absyD9 izxC1 izyD1',
+CPX:'immE0 zpE4 absEC',CPY:'immC0 zpC4 absCC',
+DEC:'zpC6 zpxD6 absCE absxDE',DEX:'impCA',DEY:'imp88',INX:'impE8',INY:'impC8',
+EOR:'imm49 zp45 zpx55 abs4D absx5D absy59 izx41 izy51',
+INC:'zpE6 zpxF6 absEE absxFE',
+JMP:'abs4C ind6C',JSR:'abs20',
+LDA:'immA9 zpA5 zpxB5 absAD absxBD absyB9 izxA1 izyB1',
+LDX:'immA2 zpA6 zpyB6 absAE absyBE',
+LDY:'immA0 zpA4 zpxB4 absAC absxBC',
+LSR:'acc4A zp46 zpx56 abs4E absx5E',NOP:'impEA',
+ORA:'imm09 zp05 zpx15 abs0D absx1D absy19 izx01 izy11',
+PHA:'imp48',PHP:'imp08',PLA:'imp68',PLP:'imp28',
+ROL:'acc2A zp26 zpx36 abs2E absx3E',
+ROR:'acc6A zp66 zpx76 abs6E absx7E',
+RTI:'imp40',RTS:'imp60',
+SBC:'immE9 zpE5 zpxF5 absED absxFD absyF9 izxE1 izyF1',
+STA:'zp85 zpx95 abs8D absx9D absy99 izx81 izy91',
+STX:'zp86 zpy96 abs8E',STY:'zp84 zpx94 abs8C',
+TAX:'impAA',TAY:'impA8',TSX:'impBA',TXA:'imp8A',TXS:'imp9A',TYA:'imp98'
+};
+var MODE_LEN={imp:1,acc:1,imm:2,zp:2,zpx:2,zpy:2,izx:2,izy:2,rel:2,abs:3,absx:3,absy:3,ind:3};
+var RMW={ASL:1,LSR:1,ROL:1,ROR:1,INC:1,DEC:1};
+function baseCycles(mn,mode){
+  if(mn==='BRK')return 7; if(mn==='JSR')return 6; if(mn==='RTS'||mn==='RTI')return 6;
+  if(mn==='PHA'||mn==='PHP')return 3; if(mn==='PLA'||mn==='PLP')return 4;
+  if(mn==='JMP')return mode==='ind'?5:3;
+  if(mode==='rel')return 2;
+  if(RMW[mn])return {acc:2,zp:5,zpx:6,abs:6,absx:7}[mode];
+  if(mn==='BIT')return mode==='zp'?3:4;
+  if(mn==='STA')return {zp:3,zpx:4,abs:4,absx:5,absy:5,izx:6,izy:6}[mode];
+  if(mn==='STX'||mn==='STY')return {zp:3,zpx:4,zpy:4,abs:4}[mode];
+  return {imp:2,acc:2,imm:2,zp:3,zpx:4,zpy:4,abs:4,absx:4,absy:4,izx:6,izy:5}[mode];
+}
+var OPCODES={}, BY_OPCODE={};
+Object.keys(TABLE_SRC).forEach(function(mn){
+  OPCODES[mn]={};
+  TABLE_SRC[mn].split(' ').forEach(function(tok){
+    var m=tok.match(/^([a-z]+)([0-9A-F]{2})$/), mode=m[1], op=parseInt(m[2],16);
+    OPCODES[mn][mode]={opcode:op,mode:mode,mnemonic:mn,length:MODE_LEN[mode],cycles:baseCycles(mn,mode)};
+    BY_OPCODE[op]=OPCODES[mn][mode];
+  });
+});
+
+/* ============ Expression evaluator ============ */
+function evalExpr(expr, symbols, pass){
+  expr=String(expr).trim();
+  if(!expr) throw new Error('空運算式 empty expression');
+  var lo=false,hi=false;
+  if(expr[0]==='<'){lo=true;expr=expr.slice(1).trim();}
+  else if(expr[0]==='>'){hi=true;expr=expr.slice(1).trim();}
+  // split on top-level + / - (not inside quotes)
+  var terms=[],cur='',sign=1,i,ch;
+  for(i=0;i<expr.length;i++){ch=expr[i];
+    if(ch==="'" ){cur+=ch;while(i+1<expr.length&&expr[i+1]!=="'"){cur+=expr[++i];}if(i+1<expr.length)cur+=expr[++i];continue;}
+    if((ch==='+'||ch==='-')&&cur.trim()!==''){terms.push({sign:sign,text:cur});sign=(ch==='+'?1:-1);cur='';continue;}
+    cur+=ch;
+  }
+  terms.push({sign:sign,text:cur});
+  var val=0,known=true;
+  terms.forEach(function(t){
+    var s=t.text.trim(),v;
+    if(/^\$[0-9A-Fa-f]+$/.test(s))v=parseInt(s.slice(1),16);
+    else if(/^%[01]+$/.test(s))v=parseInt(s.slice(1),2);
+    else if(/^0[xX][0-9A-Fa-f]+$/.test(s))v=parseInt(s,16);
+    else if(/^[0-9]+$/.test(s))v=parseInt(s,10);
+    else if(/^'(.)'$/.test(s))v=s.charCodeAt(1);
+    else if(/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)){
+      if(Object.prototype.hasOwnProperty.call(symbols,s))v=symbols[s];
+      else if(pass===1){v=0;known=false;}
+      else throw new Error('未定義符號 undefined symbol: '+s);
+    }
+    else throw new Error('無法解析運算式 cannot parse: '+s);
+    val+=t.sign*v;
+  });
+  if(lo)val=val&0xFF; if(hi)val=(val>>8)&0xFF;
+  return {value:val,known:known,forceByte:lo||hi};
+}
+
+/* ============ Two-pass assembler ============ */
+function parseOperand(mn, operand, symbols, pass){
+  operand=(operand||'').trim();
+  var modes=OPCODES[mn];
+  if(!operand){ if(modes.imp)return{mode:'imp'}; if(modes.acc)return{mode:'acc'}; throw new Error(mn+' 需要運算元 needs an operand'); }
+  if(/^A$/i.test(operand)&&modes.acc)return{mode:'acc'};
+  var m;
+  if(operand[0]==='#'){ if(!modes.imm)throw new Error(mn+' 不支援立即定址 no immediate mode'); return{mode:'imm',expr:operand.slice(1)}; }
+  if((m=operand.match(/^\(\s*(.+?)\s*,\s*[Xx]\s*\)$/))){ if(!modes.izx)throw new Error(mn+' 不支援 (zp,X)'); return{mode:'izx',expr:m[1]}; }
+  if((m=operand.match(/^\(\s*(.+?)\s*\)\s*,\s*[Yy]$/))){ if(!modes.izy)throw new Error(mn+' 不支援 (zp),Y'); return{mode:'izy',expr:m[1]}; }
+  if((m=operand.match(/^\(\s*(.+?)\s*\)$/))){ if(!modes.ind)throw new Error(mn+' 不支援間接定址 no indirect mode'); return{mode:'ind',expr:m[1]}; }
+  if((m=operand.match(/^(.+?)\s*,\s*([XxYy])$/))){
+    var idx=m[2].toUpperCase(), ev=evalExpr(m[1],symbols,pass);
+    var zpMode=idx==='X'?'zpx':'zpy', absMode=idx==='X'?'absx':'absy';
+    if(modes[zpMode]&&(ev.forceByte||(ev.known&&ev.value>=0&&ev.value<256)))return{mode:zpMode,expr:m[1]};
+    if(modes[absMode])return{mode:absMode,expr:m[1]};
+    if(modes[zpMode])return{mode:zpMode,expr:m[1]};
+    throw new Error(mn+' 不支援索引定址 ,'+idx);
+  }
+  if(modes.rel)return{mode:'rel',expr:operand};
+  var e2=evalExpr(operand,symbols,pass);
+  if(modes.zp&&(e2.forceByte||(e2.known&&e2.value>=0&&e2.value<256)))return{mode:'zp',expr:operand};
+  if(modes.abs)return{mode:'abs',expr:operand};
+  if(modes.zp)return{mode:'zp',expr:operand};
+  throw new Error(mn+' 定址模式不支援 unsupported addressing mode');
+}
+function stripComment(line){
+  var inQ=false;
+  for(var i=0;i<line.length;i++){var c=line[i];
+    if(c==='"')inQ=!inQ;
+    if(c===';'&&!inQ)return line.slice(0,i);
+  }
+  return line;
+}
+function assemble(source){
+  var lines=String(source).split(/\r?\n/), symbols={}, errors=[], items=[];
+  var org=0x8000, pc=org, sawOrg=false;
+  // Pass 1: symbols + sizing
+  for(var pass=1;pass<=2;pass++){
+    pc=org; var out=[]; // {addr, bytes[]}
+    for(var ln=0;ln<lines.length;ln++){
+      var raw=stripComment(lines[ln]).trim();
+      if(!raw)continue;
+      try{
+        var lm=raw.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/);
+        if(lm){ if(pass===1){ if(symbols.hasOwnProperty(lm[1]))throw new Error('標籤重複 duplicate label '+lm[1]); symbols[lm[1]]=pc; } raw=lm[2].trim(); if(!raw)continue; }
+        var cm=raw.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
+        if(cm){ if(pass===1)symbols[cm[1]]=evalExpr(cm[2],symbols,1).value; continue; }
+        var dm=raw.match(/^\.(org|byte|word|text|fill)\b\s*(.*)$/i);
+        if(dm){
+          var dir=dm[1].toLowerCase(), arg=dm[2].trim();
+          if(dir==='org'){ var v=evalExpr(arg,symbols,pass).value&0xFFFF; pc=v; if(!sawOrg){org=v;sawOrg=true;} continue; }
+          var bytes=[];
+          if(dir==='text'){ var sm=arg.match(/^"([^"]*)"$/); if(!sm)throw new Error('.text 需要引號字串'); for(var k=0;k<sm[1].length;k++)bytes.push(sm[1].charCodeAt(k)&0xFF); }
+          else if(dir==='fill'){ var fp=arg.split(','); var cnt=evalExpr(fp[0],symbols,pass).value; var fv=fp[1]?evalExpr(fp[1],symbols,pass).value&0xFF:0; for(var f=0;f<cnt;f++)bytes.push(fv); }
+          else arg.split(',').forEach(function(part){ var ev=evalExpr(part,symbols,pass);
+            if(dir==='byte')bytes.push(ev.value&0xFF); else{bytes.push(ev.value&0xFF,(ev.value>>8)&0xFF);} });
+          if(pass===2)out.push({addr:pc,bytes:bytes,line:ln+1,text:lines[ln].trim()});
+          pc+=bytes.length; continue;
+        }
+        var im=raw.match(/^([A-Za-z]{3})\b\s*(.*)$/);
+        if(!im)throw new Error('無法解析 cannot parse: '+raw);
+        var mn=im[1].toUpperCase();
+        if(!OPCODES[mn])throw new Error('未知指令 unknown mnemonic: '+mn);
+        var parsed=parseOperand(mn,im[2],symbols,pass);
+        var info=OPCODES[mn][parsed.mode];
+        if(pass===2){
+          var b=[info.opcode];
+          if(parsed.expr!==undefined){
+            var ev2=evalExpr(parsed.expr,symbols,2);
+            if(parsed.mode==='rel'){ var off=ev2.value-(pc+2); if(off<-128||off>127)throw new Error('分支超出範圍 branch out of range ('+off+')'); b.push(off&0xFF); }
+            else if(info.length===2){ if(ev2.value<-128||ev2.value>255)throw new Error('運算元超出位元組範圍 operand out of byte range: '+ev2.value); b.push(ev2.value&0xFF); }
+            else b.push(ev2.value&0xFF,(ev2.value>>8)&0xFF);
+          }
+          out.push({addr:pc,bytes:b,line:ln+1,text:lines[ln].trim()});
+        }
+        pc+=info.length;
+      }catch(e){ if(pass===2||/duplicate/.test(e.message))errors.push({line:ln+1,message:e.message}); }
+    }
+    if(pass===2)items=out;
+  }
+  // Flatten to contiguous image from org (gaps filled with 0)
+  var bytes=[], listing=[];
+  items.forEach(function(it){
+    var off=it.addr-org;
+    while(bytes.length<off)bytes.push(0);
+    it.bytes.forEach(function(b,i){bytes[off+i]=b;});
+    listing.push({addr:it.addr,bytes:it.bytes.slice(),line:it.line,text:it.text});
+  });
+  return {org:org,bytes:bytes,labels:Object.assign({},symbols),listing:listing,errors:errors};
+}
+
+/* ============ CPU core ============ */
+var F={C:0x01,Z:0x02,I:0x04,D:0x08,B:0x10,U:0x20,V:0x40,N:0x80};
+function CPU(){
+  this.mem=new Uint8Array(65536);
+  this.A=0;this.X=0;this.Y=0;this.SP=0xFD;this.PC=0;this.P=F.U|F.I;
+  this.cycles=0;this.halted=false;this.irqLine=false;this.nmiPending=false;this.lastCycles=0;
+}
+CPU.prototype.read=function(a){return this.mem[a&0xFFFF];};
+CPU.prototype.write=function(a,v){this.mem[a&0xFFFF]=v&0xFF;};
+CPU.prototype.read16=function(a){return this.read(a)|(this.read(a+1)<<8);};
+CPU.prototype.load=function(bytes,addr){for(var i=0;i<bytes.length;i++)this.mem[(addr+i)&0xFFFF]=bytes[i]&0xFF;};
+CPU.prototype.push=function(v){this.mem[0x100|this.SP]=v&0xFF;this.SP=(this.SP-1)&0xFF;};
+CPU.prototype.pull=function(){this.SP=(this.SP+1)&0xFF;return this.mem[0x100|this.SP];};
+CPU.prototype.reset=function(){
+  this.SP=(this.SP-3)&0xFF; this.P|=F.I; this.P|=F.U; this.halted=false;
+  this.PC=this.read16(0xFFFC); this.cycles+=7; return this.PC;
+};
+CPU.prototype.setZN=function(v){this.P&=~(F.Z|F.N);if((v&0xFF)===0)this.P|=F.Z;if(v&0x80)this.P|=F.N;return v&0xFF;};
+CPU.prototype.flag=function(f){return (this.P&f)?1:0;};
+CPU.prototype.setFlag=function(f,on){if(on)this.P|=f;else this.P&=~f;this.P|=F.U;};
+CPU.prototype.interrupt=function(vector,bFlag){
+  this.push((this.PC>>8)&0xFF);this.push(this.PC&0xFF);
+  this.push((this.P&~F.B|F.U|(bFlag?F.B:0))&0xFF);
+  this.P|=F.I; this.PC=this.read16(vector);
+};
+CPU.prototype.irq=function(){this.irqLine=true;};
+CPU.prototype.nmi=function(){this.nmiPending=true;};
+CPU.prototype.fetch=function(){var v=this.read(this.PC);this.PC=(this.PC+1)&0xFFFF;return v;};
+CPU.prototype.step=function(){
+  if(this.halted){this.lastCycles=0;return 0;}
+  if(this.nmiPending){this.nmiPending=false;this.interrupt(0xFFFA,false);this.cycles+=7;this.lastCycles=7;return 7;}
+  if(this.irqLine&&!(this.P&F.I)){this.irqLine=false;this.interrupt(0xFFFE,false);this.cycles+=7;this.lastCycles=7;return 7;}
+  var pc0=this.PC, op=this.fetch(), info=BY_OPCODE[op];
+  if(!info){this.halted=true;this.PC=pc0;this.lastCycles=0;return 0;}
+  var mn=info.mnemonic, mode=info.mode, cyc=info.cycles;
+  var addr=null, val=null, pageCross=false, b1,b2,base;
+  switch(mode){
+    case 'imm': addr=this.PC; val=this.fetch(); break;
+    case 'zp': addr=this.fetch(); break;
+    case 'zpx': addr=(this.fetch()+this.X)&0xFF; break;
+    case 'zpy': addr=(this.fetch()+this.Y)&0xFF; break;
+    case 'abs': addr=this.fetch()|(this.fetch()<<8); break;
+    case 'absx': base=this.fetch()|(this.fetch()<<8); addr=(base+this.X)&0xFFFF; pageCross=(base&0xFF00)!==(addr&0xFF00); break;
+    case 'absy': base=this.fetch()|(this.fetch()<<8); addr=(base+this.Y)&0xFFFF; pageCross=(base&0xFF00)!==(addr&0xFF00); break;
+    case 'izx': b1=(this.fetch()+this.X)&0xFF; addr=this.read(b1)|(this.read((b1+1)&0xFF)<<8); break;
+    case 'izy': b1=this.fetch(); base=this.read(b1)|(this.read((b1+1)&0xFF)<<8); addr=(base+this.Y)&0xFFFF; pageCross=(base&0xFF00)!==(addr&0xFF00); break;
+    case 'ind': b1=this.fetch()|(this.fetch()<<8);
+      // NMOS page-boundary bug: high byte wraps within the page
+      addr=this.read(b1)|(this.read((b1&0xFF00)|((b1+1)&0xFF))<<8); break;
+    case 'rel': b1=this.fetch(); val=b1<128?b1:b1-256; break;
+  }
+  var readVal=function(cpu){ return mode==='imm'?val:cpu.read(addr); };
+  var self=this, m, t, carry;
+  // page-cross penalty for read-type instructions (stores/RMW already pay)
+  if(pageCross&&!RMW[mn]&&mn!=='STA')cyc+=1;
+  switch(mn){
+    case 'LDA': this.A=this.setZN(readVal(this)); break;
+    case 'LDX': this.X=this.setZN(readVal(this)); break;
+    case 'LDY': this.Y=this.setZN(readVal(this)); break;
+    case 'STA': this.write(addr,this.A); break;
+    case 'STX': this.write(addr,this.X); break;
+    case 'STY': this.write(addr,this.Y); break;
+    case 'TAX': this.X=this.setZN(this.A); break;
+    case 'TAY': this.Y=this.setZN(this.A); break;
+    case 'TXA': this.A=this.setZN(this.X); break;
+    case 'TYA': this.A=this.setZN(this.Y); break;
+    case 'TSX': this.X=this.setZN(this.SP); break;
+    case 'TXS': this.SP=this.X; break;
+    case 'PHA': this.push(this.A); break;
+    case 'PHP': this.push(this.P|F.B|F.U); break;
+    case 'PLA': this.A=this.setZN(this.pull()); break;
+    case 'PLP': this.P=(this.pull()&~F.B)|F.U; break;
+    case 'AND': this.A=this.setZN(this.A&readVal(this)); break;
+    case 'ORA': this.A=this.setZN(this.A|readVal(this)); break;
+    case 'EOR': this.A=this.setZN(this.A^readVal(this)); break;
+    case 'BIT': m=readVal(this); this.setFlag(F.Z,(this.A&m)===0); this.setFlag(F.N,m&0x80); this.setFlag(F.V,m&0x40); break;
+    case 'ADC': case 'SBC': {
+      m=readVal(this); if(mn==='SBC')m^=0xFF;
+      carry=this.flag(F.C);
+      if(this.P&F.D){
+        var a=this.A, mm=readVal(this), res;
+        if(mn==='ADC'){
+          var lo=(a&0xF)+(mm&0xF)+carry, hi=(a>>4)+(mm>>4);
+          if(lo>9){lo+=6;hi++;}
+          if(hi>9)hi+=6;
+          res=((hi<<4)|(lo&0xF))&0xFF;
+          this.setFlag(F.C,hi>0xF);
+          this.setFlag(F.V,((a^res)&(mm^res)&0x80)!==0);
+          this.A=res; this.setZN(res);
+        }else{
+          var diff=a-mm-(1-carry);
+          var lo2=(a&0xF)-(mm&0xF)-(1-carry), hi2=(a>>4)-(mm>>4);
+          if(lo2<0){lo2-=6;hi2--;}
+          if(hi2<0)hi2-=6;
+          res=((hi2<<4)|(lo2&0xF))&0xFF;
+          this.setFlag(F.C,diff>=0);
+          this.setFlag(F.V,((a^mm)&(a^res)&0x80)!==0);
+          this.A=res; this.setZN(res);
+        }
+      }else{
+        t=this.A+m+carry;
+        this.setFlag(F.C,t>0xFF);
+        this.setFlag(F.V,((this.A^t)&(m^t)&0x80)!==0);
+        this.A=this.setZN(t&0xFF);
+      }
+      break; }
+    case 'CMP': case 'CPX': case 'CPY': {
+      var reg=mn==='CMP'?this.A:(mn==='CPX'?this.X:this.Y);
+      t=(reg-readVal(this))&0xFF;
+      this.setFlag(F.C,reg>=readVal(this)); this.setZN(t); break; }
+    case 'INC': this.write(addr,this.setZN((this.read(addr)+1)&0xFF)); break;
+    case 'DEC': this.write(addr,this.setZN((this.read(addr)-1)&0xFF)); break;
+    case 'INX': this.X=this.setZN((this.X+1)&0xFF); break;
+    case 'INY': this.Y=this.setZN((this.Y+1)&0xFF); break;
+    case 'DEX': this.X=this.setZN((this.X-1)&0xFF); break;
+    case 'DEY': this.Y=this.setZN((this.Y-1)&0xFF); break;
+    case 'ASL': case 'LSR': case 'ROL': case 'ROR': {
+      m=(mode==='acc')?this.A:this.read(addr); carry=this.flag(F.C);
+      if(mn==='ASL'){this.setFlag(F.C,m&0x80);t=(m<<1)&0xFF;}
+      else if(mn==='LSR'){this.setFlag(F.C,m&1);t=m>>1;}
+      else if(mn==='ROL'){this.setFlag(F.C,m&0x80);t=((m<<1)|carry)&0xFF;}
+      else{this.setFlag(F.C,m&1);t=(m>>1)|(carry<<7);}
+      t=this.setZN(t);
+      if(mode==='acc')this.A=t; else this.write(addr,t);
+      break; }
+    case 'JMP': this.PC=addr; break;
+    case 'JSR': { var ret=(this.PC-1)&0xFFFF; this.push(ret>>8); this.push(ret&0xFF); this.PC=addr; break; }
+    case 'RTS': this.PC=((this.pull()|(this.pull()<<8))+1)&0xFFFF; break;
+    case 'RTI': this.P=(this.pull()&~F.B)|F.U; this.PC=this.pull()|(this.pull()<<8); break;
+    case 'BRK': this.PC=(this.PC+1)&0xFFFF; this.interrupt(0xFFFE,true); break;
+    case 'BCC': case 'BCS': case 'BEQ': case 'BNE': case 'BMI': case 'BPL': case 'BVC': case 'BVS': {
+      var cond={BCC:!this.flag(F.C),BCS:!!this.flag(F.C),BEQ:!!this.flag(F.Z),BNE:!this.flag(F.Z),
+        BMI:!!this.flag(F.N),BPL:!this.flag(F.N),BVC:!this.flag(F.V),BVS:!!this.flag(F.V)}[mn];
+      if(cond){ cyc+=1; var target=(this.PC+val)&0xFFFF;
+        if((target&0xFF00)!==(this.PC&0xFF00))cyc+=1;
+        this.PC=target; }
+      break; }
+    case 'CLC': this.setFlag(F.C,false); break;
+    case 'SEC': this.setFlag(F.C,true); break;
+    case 'CLD': this.setFlag(F.D,false); break;
+    case 'SED': this.setFlag(F.D,true); break;
+    case 'CLI': this.setFlag(F.I,false); break;
+    case 'SEI': this.setFlag(F.I,true); break;
+    case 'CLV': this.setFlag(F.V,false); break;
+    case 'NOP': break;
+  }
+  this.cycles+=cyc; this.lastCycles=cyc;
+  return cyc;
+};
+CPU.prototype.run=function(maxSteps){
+  var n=0,total=0;
+  while(n<maxSteps&&!this.halted){ total+=this.step(); n++; if(this.lastCycles===0)break; }
+  return {steps:n,cycles:total};
+};
+function disassemble(cpu,addr){
+  var op=cpu.read(addr), info=BY_OPCODE[op];
+  if(!info)return{addr:addr,text:'.byte $'+hex(op,2)+' ; 未公開 opcode',length:1};
+  var b1=cpu.read(addr+1), b2=cpu.read(addr+2), w=b1|(b2<<8), operand='';
+  switch(info.mode){
+    case 'imm':operand='#$'+hex(b1,2);break;
+    case 'zp':operand='$'+hex(b1,2);break;
+    case 'zpx':operand='$'+hex(b1,2)+',X';break;
+    case 'zpy':operand='$'+hex(b1,2)+',Y';break;
+    case 'abs':operand='$'+hex(w,4);break;
+    case 'absx':operand='$'+hex(w,4)+',X';break;
+    case 'absy':operand='$'+hex(w,4)+',Y';break;
+    case 'izx':operand='($'+hex(b1,2)+',X)';break;
+    case 'izy':operand='($'+hex(b1,2)+'),Y';break;
+    case 'ind':operand='($'+hex(w,4)+')';break;
+    case 'acc':operand='A';break;
+    case 'rel':{var off=b1<128?b1:b1-256;operand='$'+hex((addr+2+off)&0xFFFF,4);break;}
+  }
+  return {addr:addr,text:info.mnemonic+(operand?' '+operand:''),length:info.length,cycles:info.cycles};
+}
+function hex(v,n){var s=(v>>>0).toString(16).toUpperCase();while(s.length<n)s='0'+s;return s;}
+
+/* ============ Examples ============ */
+var EXAMPLES={
+fib:'; 費氏數列 Fibonacci：把前 12 項寫入 $0200..\n; 結果應為 0,1,1,2,3,5,8,13,21,34,55,89\n        .org $8000\nstart:  LDX #$00\n        LDA #$00\n        STA $0200\n        LDA #$01\n        STA $0201\nloop:   LDA $0200,X\n        CLC\n        ADC $0201,X\n        STA $0202,X\n        INX\n        CPX #$0A\n        BNE loop\ndone:   JMP done\n',
+mul:'; 8x8 乘法：13 x 11 = 143，結果在 A 與 $10\n        .org $8000\nA_VAL   = 13\nB_VAL   = 11\nstart:  LDA #$00\n        LDX #B_VAL\nloop:   CLC\n        ADC #A_VAL\n        DEX\n        BNE loop\n        STA $10\ndone:   JMP done\n',
+bcd:'; BCD 十進位模式：$59 + $42 = $101 -> A=$01, C=1\n        .org $8000\nstart:  SED\n        CLC\n        LDA #$59\n        ADC #$42\n        STA $10\n        CLD\ndone:   JMP done\n',
+string:'; (間接),Y 複製字串到 $0300\n        .org $8000\nPTR     = $10\nstart:  LDA #<msg\n        STA PTR\n        LDA #>msg\n        STA PTR+1\n        LDY #$00\nloop:   LDA (PTR),Y\n        BEQ done\n        STA $0300,Y\n        INY\n        BNE loop\ndone:   JMP done\nmsg:    .text "HELLO 6502"\n        .byte $00\n',
+irq:'; IRQ 範例：主程式開中斷後閒置；\n; 按「觸發 IRQ」會跳到 handler，$20 遞增\n        .org $8000\nstart:  CLI\nidle:   NOP\n        JMP idle\nhandler: INC $20\n        RTI\n        .org $FFFA\n        .word handler   ; NMI 向量\n        .word start     ; RESET 向量\n        .word handler   ; IRQ 向量\n'
+};
+
+/* ============ UI ============ */
+var cpu=new CPU(), assembled=null, running=false, rafId=null;
+function $(id){return document.getElementById(id);}
+function loadProgram(){
+  if(!assembled||assembled.errors.length)return;
+  cpu=new CPU();
+  cpu.load(assembled.bytes,assembled.org);
+  // reset vector defaults to org unless program set one
+  if(cpu.read16(0xFFFC)===0){cpu.mem[0xFFFC]=assembled.org&0xFF;cpu.mem[0xFFFD]=(assembled.org>>8)&0xFF;}
+  cpu.SP=0xFF; cpu.reset();
+  render();
+}
+function doAssemble(){
+  assembled=assemble($('src').value);
+  var st=$('asmStatus');
+  if(assembled.errors.length){
+    st.innerHTML='<span class="err">組譯錯誤：'+assembled.errors.map(function(e){return '第 '+e.line+' 行 '+e.message;}).join('；')+'</span>';
+  }else{
+    st.innerHTML='<span class="ok">組譯成功</span>：'+assembled.bytes.length+' bytes @ $'+hex(assembled.org,4)+
+      '，標籤 '+Object.keys(assembled.labels).length+' 個。';
+  }
+  $('listing').textContent=assembled.listing.map(function(it){
+    return '$'+hex(it.addr,4)+'  '+it.bytes.map(function(b){return hex(b,2);}).join(' ').padEnd(11)+' '+it.text;
+  }).join('\n')||'（無輸出）';
+  loadProgram();
+}
+function dump(base,len){
+  var out=[];
+  for(var r=0;r<len;r+=16){
+    var row='$'+hex((base+r)&0xFFFF,4)+': ';
+    for(var c=0;c<16;c++)row+=hex(cpu.read(base+r+c),2)+' ';
+    out.push(row);
+  }
+  return out.join('\n');
+}
+function render(){
+  var regs=[['A',hex(cpu.A,2)],['X',hex(cpu.X,2)],['Y',hex(cpu.Y,2)],['SP',hex(cpu.SP,2)],
+    ['PC',hex(cpu.PC,4)],['P',hex(cpu.P,2)],['CYCLES',String(cpu.cycles)]];
+  $('regs').innerHTML=regs.map(function(r){return '<div class="reg"><b>'+r[1]+'</b><span>'+r[0]+'</span></div>';}).join('');
+  var names=[['N',F.N],['V',F.V],['U',F.U],['B',F.B],['D',F.D],['I',F.I],['Z',F.Z],['C',F.C]];
+  $('flags').innerHTML=names.map(function(n){
+    return '<span class="flag'+((cpu.P&n[1])?' on':'')+'">'+n[0]+'</span>';}).join('');
+  var d=disassemble(cpu,cpu.PC);
+  $('nextIns').textContent='下一道指令：$'+hex(cpu.PC,4)+'  '+d.text+'（'+(d.cycles||'?')+' 週期起）'+(cpu.halted?'　⚠ 已停機（未公開 opcode）':'');
+  $('memView').textContent=dump(cpu.PC&0xFFF0,64);
+  $('zpView').textContent=dump(0,64);
+}
+function setExample(){ $('src').value=EXAMPLES[$('example').value]; doAssemble(); }
+$('example').addEventListener('change',setExample);
+$('assemble').addEventListener('click',doAssemble);
+$('step').addEventListener('click',function(){cpu.step();render();});
+$('reset').addEventListener('click',loadProgram);
+$('irqBtn').addEventListener('click',function(){cpu.irq();cpu.step();render();});
+$('nmiBtn').addEventListener('click',function(){cpu.nmi();cpu.step();render();});
+$('speed').addEventListener('input',function(){$('speedVal').textContent=$('speed').value;});
+$('run').addEventListener('click',function(){
+  running=!running; $('run').textContent=running?'暫停 Pause':'執行 Run';
+  if(running){ var frame=function(){ if(!running)return;
+      cpu.run(parseInt($('speed').value,10)||10); render();
+      if(cpu.halted){running=false;$('run').textContent='執行 Run';return;}
+      rafId=(typeof requestAnimationFrame==='function')?requestAnimationFrame(frame):setTimeout(frame,16); };
+    frame();
+  }else if(rafId&&typeof cancelAnimationFrame==='function')cancelAnimationFrame(rafId);
+});
+setExample();
+
+window.__app={assemble:assemble,CPU:CPU,cpu:cpu,OPCODES:OPCODES,BY_OPCODE:BY_OPCODE,
+  disassemble:disassemble,evalExpr:evalExpr,EXAMPLES:EXAMPLES,FLAGS:F,
+  getAssembled:function(){return assembled;},getCPU:function(){return cpu;}};
+</script>
+</body>
+</html>
